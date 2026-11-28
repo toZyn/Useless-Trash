@@ -1,121 +1,330 @@
-
-name: Tiny 2.1 VNC
+name: Tiny 2.1
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Execution mode
+        required: true
+        type: choice
+        default: native
+        options:
+          - native
+          - dos-vnc
 
 permissions:
   contents: read
 
+concurrency:
+  group: tiny-2-1-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   tiny:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
 
     steps:
-      - name: Connect Tailscale
-        uses: tailscale/github-action@v4
-        with:
-          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
-          version: latest
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Validate repository files
+        shell: bash
         run: |
+          set -Eeuo pipefail
+          test -s dos/TINY.C
+          test -s dos/TINY.BIN
+          test -s dos/TINY.EXE
+          test -s dos/README.TXT
+          file dos/TINY.C dos/TINY.BIN dos/TINY.EXE
+          sha256sum dos/TINY.C dos/TINY.BIN dos/TINY.EXE dos/README.TXT
+
+      - name: Validate TINY.BIN header
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct
+
+          p = Path("dos/TINY.BIN")
+          data = p.read_bytes()
+
+          if len(data) < 12:
+              raise SystemExit("TINY.BIN es demasiado pequeño")
+
+          if data[:4] != b"TNY2":
+              raise SystemExit("TINY.BIN no contiene la cabecera TNY2 esperada")
+
+          d, layers, heads, hidden = struct.unpack_from("<HHHH", data, 4)
+
+          if not 8 <= d <= 128:
+              raise SystemExit(f"D inválido: {d}")
+
+          if not 1 <= layers <= 8:
+              raise SystemExit(f"layers inválido: {layers}")
+
+          if heads < 1 or d % heads:
+              raise SystemExit(f"heads inválido: {heads}")
+
+          if not 8 <= hidden <= 512:
+              raise SystemExit(f"hidden inválido: {hidden}")
+
+          print(f"TNY2 válido: D={d}, L={layers}, H={heads}, HID={hidden}")
+          print(f"Tamaño: {len(data)} bytes")
+          PY
+
+      - name: Build native Tiny
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p /tmp/tiny-native
+          gcc \
+            -O3 \
+            -std=c89 \
+            -Wall \
+            -Wextra \
+            dos/TINY.C \
+            -lm \
+            -o /tmp/tiny-native/TINY
+          cp dos/TINY.BIN /tmp/tiny-native/TINY.BIN
+          file /tmp/tiny-native/TINY
+          sha256sum /tmp/tiny-native/TINY /tmp/tiny-native/TINY.BIN
+
+      - name: Native smoke test
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd /tmp/tiny-native
+          printf 'what is 7 times 8\nquit\n' \
+            | ./TINY 0 -p \
+            | tee /tmp/tiny-smoke.log
+          grep -Fq 'Ready:' /tmp/tiny-smoke.log
+          grep -Fq 'Goodbye!' /tmp/tiny-smoke.log
+
+      - name: Prepare native artifact
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p dist
+          cp /tmp/tiny-native/TINY dist/tiny-native-x86_64
+          cp dos/TINY.BIN dist/TINY.BIN
+          (
+            cd dist
+            sha256sum tiny-native-x86_64 TINY.BIN > SHA256SUMS
+          )
+
+      - name: Upload native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tiny-2.1-native-x86_64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Install DOS VNC dependencies
+        if: ${{ inputs.mode == 'dos-vnc' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            dosbox xvfb x11vnc x11-utils xauth git
+            dosbox \
+            xvfb \
+            x11vnc
+          dosbox --version | head -n 1
+          Xvfb -version 2>&1 | head -n 2 || true
+          x11vnc -version 2>&1 | head -n 2
 
-      - name: Download Tiny 2.1
-        run: |
-          git clone --depth 1 \
-            https://github.com/WollyMonjac/Tiny-2.1.git
-          test -s Tiny-2.1/dos/TINY.EXE
-          test -s Tiny-2.1/dos/TINY.BIN
+      - name: Connect to Tailscale
+        if: ${{ inputs.mode == 'dos-vnc' }}
+        uses: tailscale/github-action@v4.4.0
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          version: 1.104.7
 
-      - name: Launch Tiny 2.1
+      - name: Prepare DOS runtime
+        if: ${{ inputs.mode == 'dos-vnc' }}
+        shell: bash
         env:
           VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
-          DISPLAY: ":99"
-          SDL_AUDIODRIVER: dummy
         run: |
           set -Eeuo pipefail
 
-          test -n "$VNC_PASSWORD"
+          if [[ -z "${VNC_PASSWORD:-}" ]]; then
+            echo "::error::Configura el secreto VNC_PASSWORD."
+            exit 1
+          fi
 
-          TS_IP="$(tailscale ip -4 | head -n1)"
-          VNC_AUTH="$(mktemp)"
+          TS_IP="$(tailscale ip -4 | head -n 1)"
+          test -n "$TS_IP"
+          printf '%s\n' "$TS_IP" > /tmp/tailscale-ip
 
-          chmod 600 "$VNC_AUTH"
-          x11vnc -storepasswd "$VNC_PASSWORD" "$VNC_AUTH"
+          rm -rf /tmp/tiny-dos
+          mkdir -p /tmp/tiny-dos
+          cp dos/TINY.EXE dos/TINY.BIN /tmp/tiny-dos/
 
-          Xvfb :99 -screen 0 800x600x24 -nolisten tcp \
-            > /tmp/xvfb.log 2>&1 &
-          XVFB_PID=$!
-
-          trap 'kill $(jobs -pr) 2>/dev/null || true; rm -f "$VNC_AUTH"' EXIT
-
-          for i in {1..30}; do
-            if xdpyinfo >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-
-          xdpyinfo >/dev/null
+          x11vnc -storepasswd "$VNC_PASSWORD" /tmp/vnc.pass >/dev/null
+          chmod 600 /tmp/vnc.pass
 
           cat > /tmp/dosbox.conf <<'EOF'
           [sdl]
           fullscreen=false
+          fulldouble=false
+          fullresolution=original
+          windowresolution=original
           output=surface
-          autolock=false
 
           [dosbox]
           machine=svga_s3
-          memsize=16
+          memsize=8
 
           [render]
           frameskip=0
+          aspect=true
           scaler=none
 
           [cpu]
           core=dynamic
-          cputype=auto
+          cputype=pentium_slow
           cycles=max
 
           [mixer]
           nosound=true
 
-          [sblaster]
-          sbtype=none
-
-          [speaker]
-          pcspeaker=false
+          [autoexec]
+          mount c /tmp/tiny-dos
+          c:
+          TINY.EXE 0 /QUIET
+          exit
           EOF
+
+      - name: Start private VNC desktop
+        if: ${{ inputs.mode == 'dos-vnc' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          TS_IP="$(cat /tmp/tailscale-ip)"
+
+          Xvfb :99 \
+            -screen 0 800x600x24 \
+            -nolisten tcp \
+            -ac \
+            > /tmp/xvfb.log 2>&1 &
+
+          XVFB_PID=$!
+          printf '%s\n' "$XVFB_PID" > /tmp/xvfb.pid
+
+          for _ in {1..20}; do
+            if [[ -S /tmp/.X11-unix/X99 ]]; then
+              break
+            fi
+            kill -0 "$XVFB_PID"
+            sleep 1
+          done
+
+          test -S /tmp/.X11-unix/X99
 
           x11vnc \
             -display :99 \
             -listen "$TS_IP" \
             -rfbport 5900 \
-            -rfbauth "$VNC_AUTH" \
+            -rfbauth /tmp/vnc.pass \
             -forever \
             -shared \
-            > /tmp/vnc.log 2>&1 &
+            -noxdamage \
+            -repeat \
+            > /tmp/x11vnc.log 2>&1 &
 
           VNC_PID=$!
+          printf '%s\n' "$VNC_PID" > /tmp/x11vnc.pid
 
-          echo "============================"
-          echo "TINY 2.1"
-          echo "VNC: $TS_IP:5900"
-          echo "============================"
+          for _ in {1..20}; do
+            if ss -lnt | grep -Fq "$TS_IP:5900"; then
+              break
+            fi
+            kill -0 "$VNC_PID"
+            sleep 1
+          done
 
-          timeout 15m dosbox \
+          ss -lnt | grep -F "$TS_IP:5900"
+
+      - name: Start Tiny DOS
+        if: ${{ inputs.mode == 'dos-vnc' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          DISPLAY=:99 \
+          SDL_AUDIODRIVER=dummy \
+          dosbox \
             -conf /tmp/dosbox.conf \
-            -c "mount c \"$PWD/Tiny-2.1/dos\"" \
-            -c "c:" \
-            -c "TINY.EXE 0 /QUIET" \
-            -c "exit" || {
-              STATUS=$?
-              if [[ "$STATUS" != 124 ]]; then
-                exit "$STATUS"
-              fi
-            }
+            > /tmp/dosbox.log 2>&1 &
+
+          DOSBOX_PID=$!
+          printf '%s\n' "$DOSBOX_PID" > /tmp/dosbox.pid
+
+          sleep 3
+
+          if ! kill -0 "$DOSBOX_PID" 2>/dev/null; then
+            cat /tmp/dosbox.log
+            exit 1
+          fi
+
+      - name: Connection information
+        if: ${{ inputs.mode == 'dos-vnc' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          TS_IP="$(cat /tmp/tailscale-ip)"
+
+          echo "========================================"
+          echo "              TINY 2.1 DOS"
+          echo "========================================"
+          echo "VNC:       $TS_IP:5900"
+          echo "Display:   800x600"
+          echo "Emulator:  DOSBox"
+          echo "Network:   Tailscale only"
+          echo "Sound:     disabled"
+          echo "========================================"
+
+          {
+            echo "## Tiny 2.1 DOS"
+            echo
+            echo "VNC: \`$TS_IP:5900\`"
+            echo
+            echo "La contraseña es el secreto VNC_PASSWORD."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          tailscale status
+
+      - name: Interactive CI session
+        if: ${{ inputs.mode == 'dos-vnc' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          DOSBOX_PID="$(cat /tmp/dosbox.pid)"
+          DEADLINE=$((SECONDS + 2100))
+
+          while kill -0 "$DOSBOX_PID" 2>/dev/null; do
+            if (( SECONDS >= DEADLINE )); then
+              kill "$DOSBOX_PID" 2>/dev/null || true
+              break
+            fi
+            sleep 15
+          done
+
+      - name: DOS logs
+        if: ${{ always() && inputs.mode == 'dos-vnc' }}
+        shell: bash
+        run: |
+          set +e
+          echo "===== DOSBox ====="
+          cat /tmp/dosbox.log
+          echo "===== x11vnc ====="
+          cat /tmp/x11vnc.log
+          echo "===== Xvfb ====="
+          cat /tmp/xvfb.log
