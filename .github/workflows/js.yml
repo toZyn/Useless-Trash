@@ -1,0 +1,121 @@
+
+name: Tiny 2.1 VNC
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tiny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Connect Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          version: latest
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            dosbox xvfb x11vnc x11-utils xauth git
+
+      - name: Download Tiny 2.1
+        run: |
+          git clone --depth 1 \
+            https://github.com/WollyMonjac/Tiny-2.1.git
+          test -s Tiny-2.1/dos/TINY.EXE
+          test -s Tiny-2.1/dos/TINY.BIN
+
+      - name: Launch Tiny 2.1
+        env:
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+          DISPLAY: ":99"
+          SDL_AUDIODRIVER: dummy
+        run: |
+          set -Eeuo pipefail
+
+          test -n "$VNC_PASSWORD"
+
+          TS_IP="$(tailscale ip -4 | head -n1)"
+          VNC_AUTH="$(mktemp)"
+
+          chmod 600 "$VNC_AUTH"
+          x11vnc -storepasswd "$VNC_PASSWORD" "$VNC_AUTH"
+
+          Xvfb :99 -screen 0 800x600x24 -nolisten tcp \
+            > /tmp/xvfb.log 2>&1 &
+          XVFB_PID=$!
+
+          trap 'kill $(jobs -pr) 2>/dev/null || true; rm -f "$VNC_AUTH"' EXIT
+
+          for i in {1..30}; do
+            if xdpyinfo >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          xdpyinfo >/dev/null
+
+          cat > /tmp/dosbox.conf <<'EOF'
+          [sdl]
+          fullscreen=false
+          output=surface
+          autolock=false
+
+          [dosbox]
+          machine=svga_s3
+          memsize=16
+
+          [render]
+          frameskip=0
+          scaler=none
+
+          [cpu]
+          core=dynamic
+          cputype=auto
+          cycles=max
+
+          [mixer]
+          nosound=true
+
+          [sblaster]
+          sbtype=none
+
+          [speaker]
+          pcspeaker=false
+          EOF
+
+          x11vnc \
+            -display :99 \
+            -listen "$TS_IP" \
+            -rfbport 5900 \
+            -rfbauth "$VNC_AUTH" \
+            -forever \
+            -shared \
+            > /tmp/vnc.log 2>&1 &
+
+          VNC_PID=$!
+
+          echo "============================"
+          echo "TINY 2.1"
+          echo "VNC: $TS_IP:5900"
+          echo "============================"
+
+          timeout 15m dosbox \
+            -conf /tmp/dosbox.conf \
+            -c "mount c \"$PWD/Tiny-2.1/dos\"" \
+            -c "c:" \
+            -c "TINY.EXE 0 /QUIET" \
+            -c "exit" || {
+              STATUS=$?
+              if [[ "$STATUS" != 124 ]]; then
+                exit "$STATUS"
+              fi
+            }
